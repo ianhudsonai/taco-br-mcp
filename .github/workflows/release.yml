@@ -3,10 +3,6 @@ name: Release
 # npm exchanges the GitHub OIDC token for a short-lived publish credential and attaches
 # provenance on its own. The trusted publisher is configured on npmjs.com (package
 # Settings -> Trusted Publisher: ianhudsonai/taco-br-mcp, workflow release.yml).
-#
-# TRANSITION: NPM_TOKEN is still wired below as a fallback. npm tries OIDC first and only
-# uses the token if OIDC is unavailable. Once a release has gone through with the trusted
-# publisher configured, delete the NODE_AUTH_TOKEN env and the NPM_TOKEN secret.
 on:
   push:
     tags: ['v*']
@@ -19,8 +15,8 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24 # trusted publishing needs Node >= 22.14 and npm >= 11.5.1
           cache: npm
@@ -37,6 +33,3 @@ jobs:
       - name: Check tag matches package.json version
         run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
       - run: npm publish --provenance --access public
-        env:
-          # Fallback only; remove after the first successful trusted-publishing release.
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
