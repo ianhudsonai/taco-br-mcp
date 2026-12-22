@@ -5,6 +5,8 @@ import type { RateLimiter } from './rate-limit.js';
 
 export interface HttpAppOptions {
   onerror?: (error: Error) => void;
+  /** Optional resolver for Access-Control-Allow-Origin. Defaults to '*'. */
+  allowOrigin?: (request: Request) => string | null;
 }
 
 /** Per-request facts only the host (Worker or Node) knows. */
@@ -20,6 +22,8 @@ export type HttpApp = (request: Request, context: RequestContext) => Promise<Res
 export const MCP_PATH = '/mcp';
 
 const RETRY_AFTER_SECONDS = '30';
+const ALLOWED_CORS_HEADERS =
+  'content-type, accept, mcp-session-id, mcp-protocol-version, last-event-id';
 
 function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -28,17 +32,19 @@ function json(body: unknown, status = 200, headers: Record<string, string> = {})
   });
 }
 
-function withCors(response: Response, request: Request): Response {
+function withCors(
+  response: Response,
+  request: Request,
+  allowOrigin?: (request: Request) => string | null
+): Response {
   const headers = new Headers(response.headers);
-  headers.set('access-control-allow-origin', '*');
+  const origin = allowOrigin ? allowOrigin(request) : '*';
+  if (origin !== null) headers.set('access-control-allow-origin', origin);
   headers.set('access-control-expose-headers', 'mcp-session-id, retry-after');
   headers.set('vary', 'origin');
   if (request.method === 'OPTIONS') {
     headers.set('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS');
-    headers.set(
-      'access-control-allow-headers',
-      request.headers.get('access-control-request-headers') ?? '*'
-    );
+    headers.set('access-control-allow-headers', ALLOWED_CORS_HEADERS);
     headers.set('access-control-max-age', '86400');
   }
   return new Response(response.body, { status: response.status, headers });
@@ -80,10 +86,10 @@ export function createApp(options: HttpAppOptions = {}): HttpApp {
 
   return async (request, context) => {
     try {
-      return withCors(await route(request, context), request);
+      return withCors(await route(request, context), request, options.allowOrigin);
     } catch (error) {
       options.onerror?.(error instanceof Error ? error : new Error(String(error)));
-      return withCors(json({ error: 'internal_error' }, 500), request);
+      return withCors(json({ error: 'internal_error' }, 500), request, options.allowOrigin);
     }
   };
 }

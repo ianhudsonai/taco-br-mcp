@@ -37,27 +37,51 @@ export interface SearchHit {
   corrected?: string;
 }
 
-function queryStems(text: string): string[] {
-  return tokenize(text)
-    .filter((t) => !STOPWORDS.has(t))
-    .map(stem);
-}
+const MAX_QUERY_LENGTH = 200;
+const MAX_QUERY_TOKENS = 12;
+const MAX_SYNONYM_VARIANTS = 24;
+const MAX_CORRECTION_SYNONYM_VARIANTS = 8;
+const MAX_TYPO_TOKEN_LENGTH = 40;
 
-function matches(queryStem: string, nameStem: string): boolean {
-  return nameStem === queryStem || (queryStem.length >= 3 && nameStem.startsWith(queryStem));
+function queryStemsFromTokens(tokens: string[]): string[] {
+  return tokens.filter((t) => !STOPWORDS.has(t)).map(stem);
 }
 
 function scoreOne(q: string[], entry: FoodIndex): number | null {
+  const stems = entry.stems;
+  const stemCount = stems.length;
   const positions: number[] = [];
-  for (const qs of q) {
-    const i = entry.stems.findIndex((ns) => matches(qs, ns));
-    if (i < 0) return null;
-    positions.push(i);
+  let exactCount = 0;
+  for (let qi = 0; qi < q.length; qi++) {
+    const qs = q[qi]!;
+    let found = -1;
+    let exact = false;
+    for (let si = 0; si < stemCount; si++) {
+      const ns = stems[si]!;
+      if (ns === qs) {
+        if (found < 0) found = si;
+        exact = true;
+        break;
+      }
+      if (found < 0 && qs.length >= 3 && ns.startsWith(qs)) {
+        found = si;
+      }
+    }
+    if (found < 0) return null;
+    positions.push(found);
+    if (exact) exactCount += 1;
   }
   let score = 100;
   if (positions[0] === 0) score += 50; // the query starts with the food's base name
-  if (positions.every((p, i) => i === 0 || p > positions[i - 1]!)) score += 20; // same order
-  score += q.filter((qs) => entry.stems.includes(qs)).length * 5; // exact stems beat prefixes
+  let inOrder = true;
+  for (let i = 1; i < positions.length; i++) {
+    if (positions[i]! <= positions[i - 1]!) {
+      inOrder = false;
+      break;
+    }
+  }
+  if (inOrder) score += 20; // same order
+  score += exactCount * 5; // exact stems beat prefixes
   return score;
 }
 
@@ -74,39 +98,71 @@ function rank(q: string[]): { food: Food; score: number }[] {
 interface SynonymRule {
   from: string;
   fromStems: string[];
-  to: string[];
+  toTokens: string[][];
 }
 
 const RULES: SynonymRule[] = SYNONYMS.map(([from, to]) => ({
   from,
   fromStems: tokenize(from).map(stem),
-  to: [...to]
+  toTokens: to.map((alt) => tokenize(alt))
 }));
 
+const RULES_BY_FIRST_STEM = (() => {
+  const map = new Map<string, SynonymRule[]>();
+  for (const rule of RULES) {
+    const first = rule.fromStems[0];
+    if (!first) continue;
+    const list = map.get(first);
+    if (list) list.push(rule);
+    else map.set(first, [rule]);
+  }
+  return map;
+})();
+
 /** Variants of the query with one synonym applied, or two when aliases chain ("bolacha água e sal"). */
-function synonymVariants(tokens: string[]): { tokens: string[]; via: string }[] {
+function synonymVariants(
+  tokens: string[],
+  maxDepth = 2,
+  maxVariants = MAX_SYNONYM_VARIANTS
+): { tokens: string[]; via: string }[] {
+  if (maxDepth <= 0 || maxVariants <= 0 || tokens.length === 0) return [];
   const out: { tokens: string[]; via: string }[] = [];
   const seen = new Set([tokens.join(' ')]);
+  const maxReplacedTokens = MAX_QUERY_TOKENS * 2;
   let frontier = [{ tokens, via: '' }];
-  for (let depth = 0; depth < 2; depth++) {
+  for (let depth = 0; depth < maxDepth && out.length < maxVariants; depth++) {
     const next: typeof frontier = [];
     for (const current of frontier) {
+      if (out.length >= maxVariants) break;
       const stems = current.tokens.map(stem);
-      for (const rule of RULES) {
-        const at = stems.findIndex((_, i) => rule.fromStems.every((t, j) => stems[i + j] === t));
-        if (at < 0) continue;
-        for (const alt of rule.to) {
-          const replaced = [
-            ...current.tokens.slice(0, at),
-            ...tokenize(alt),
-            ...current.tokens.slice(at + rule.fromStems.length)
-          ];
-          const key = replaced.join(' ');
-          if (seen.has(key)) continue;
-          seen.add(key);
-          const variant = { tokens: replaced, via: current.via || rule.from };
-          out.push(variant);
-          next.push(variant);
+      for (let at = 0; at < stems.length && out.length < maxVariants; at++) {
+        const candidates = RULES_BY_FIRST_STEM.get(stems[at]!);
+        if (!candidates) continue;
+        for (const rule of candidates) {
+          if (out.length >= maxVariants) break;
+          let matched = true;
+          for (let j = 1; j < rule.fromStems.length; j++) {
+            if (stems[at + j] !== rule.fromStems[j]) {
+              matched = false;
+              break;
+            }
+          }
+          if (!matched) continue;
+          for (const altTokens of rule.toTokens) {
+            if (out.length >= maxVariants) break;
+            const replaced = [
+              ...current.tokens.slice(0, at),
+              ...altTokens,
+              ...current.tokens.slice(at + rule.fromStems.length)
+            ];
+            if (replaced.length > maxReplacedTokens) continue;
+            const key = replaced.join(' ');
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const variant = { tokens: replaced, via: current.via || rule.from };
+            out.push(variant);
+            next.push(variant);
+          }
         }
       }
     }
@@ -116,18 +172,26 @@ function synonymVariants(tokens: string[]): { tokens: string[]; via: string }[] 
 }
 
 /** Literal hits first, then hits found through synonyms. Ties keep the table's own order. */
-function searchTokens(tokens: string[]): SearchHit[] {
-  const literal: SearchHit[] = rank(queryStems(tokens.join(' ')));
+function searchTokens(
+  tokens: string[],
+  synonymDepth = 2,
+  maxSynonymVariants = MAX_SYNONYM_VARIANTS
+): { hits: SearchHit[]; variantsUsed: number } {
+  const literal: SearchHit[] = rank(queryStemsFromTokens(tokens));
   const seen = new Set(literal.map((h) => h.food.id));
   const extra: SearchHit[] = [];
-  for (const variant of synonymVariants(tokens)) {
-    for (const hit of rank(queryStems(variant.tokens.join(' ')))) {
+  const variants = synonymVariants(tokens, synonymDepth, maxSynonymVariants);
+  for (const variant of variants) {
+    for (const hit of rank(queryStemsFromTokens(variant.tokens))) {
       if (seen.has(hit.food.id)) continue;
       seen.add(hit.food.id);
       extra.push({ ...hit, score: hit.score - 1000, via: variant.via });
     }
   }
-  return [...literal, ...extra].sort((a, b) => b.score - a.score || a.food.id - b.food.id);
+  return {
+    hits: [...literal, ...extra].sort((a, b) => b.score - a.score || a.food.id - b.food.id),
+    variantsUsed: variants.length
+  };
 }
 
 /**
@@ -191,9 +255,13 @@ const MIN_TYPO_LENGTH = 4;
 const MAX_CANDIDATES_PER_WORD = 3;
 const MAX_CORRECTIONS = 9;
 
+const VOCAB_STEM_SET = new Set(VOCAB.map((v) => v.stem));
+
 function isKnown(token: string): boolean {
   const s = stem(token);
-  return VOCAB.some((v) => matches(s, v.stem));
+  if (VOCAB_STEM_SET.has(s)) return true;
+  if (s.length < 3) return false;
+  return VOCAB.some((v) => v.stem.startsWith(s));
 }
 
 /**
@@ -202,6 +270,7 @@ function isKnown(token: string): boolean {
  * a missing, extra or swapped letter counts. The first letter must agree.
  */
 function nearestWords(token: string): { word: string; distance: number }[] {
+  if (token.length > MAX_TYPO_TOKEN_LENGTH) return [];
   const key = spellingKey(token);
   if (key.length < MIN_TYPO_LENGTH) return [];
   const limit = key.length >= 8 ? 2 : 1;
@@ -241,10 +310,13 @@ function searchWithCorrections(tokens: string[]): SearchHit[] {
   }
 
   const best = new Map<number, SearchHit>();
+  let remainingSynonymBudget = MAX_CORRECTION_SYNONYM_VARIANTS;
   for (const combo of combos) {
     if (combo.distance === 0) continue;
     const corrected = combo.tokens.join(' ');
-    for (const hit of searchTokens(combo.tokens)) {
+    const { hits, variantsUsed } = searchTokens(combo.tokens, 1, remainingSynonymBudget);
+    remainingSynonymBudget = Math.max(0, remainingSynonymBudget - variantsUsed);
+    for (const hit of hits) {
       const score = hit.score - 2000 - 100 * combo.distance;
       const seen = best.get(hit.food.id);
       if (!seen || score > seen.score) best.set(hit.food.id, { ...hit, score, corrected });
@@ -259,7 +331,9 @@ function searchWithCorrections(tokens: string[]): SearchHit[] {
  * order (by id), so results are deterministic.
  */
 export function searchFoods(query: string): SearchHit[] {
-  const tokens = tokenize(query);
-  const hits = searchTokens(tokens);
+  const boundedQuery = query.length > MAX_QUERY_LENGTH ? query.slice(0, MAX_QUERY_LENGTH) : query;
+  const tokens = tokenize(boundedQuery).slice(0, MAX_QUERY_TOKENS);
+  if (tokens.length === 0) return [];
+  const { hits } = searchTokens(tokens);
   return hits.length > 0 ? hits : searchWithCorrections(tokens);
 }
